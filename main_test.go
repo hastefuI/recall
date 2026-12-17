@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -669,5 +672,141 @@ func TestRunEnvFlagSeparatesCachedResults(t *testing.T) {
 
 	if got := countRuns(t, marker); got != 2 {
 		t.Errorf("command executed %d times, want 2 (a new token must miss the cache)", got)
+	}
+}
+
+func TestTryRemoveLockDoesNotCreateMissingFile(t *testing.T) {
+	t.Setenv("RECALL_CACHE_DIR", t.TempDir())
+
+	dir, err := cacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	const name = "missing" + cacheExt + ".lock"
+	if tryRemoveLock(dir, name, time.Now()) {
+		t.Error("tryRemoveLock() = true for a missing file, want false")
+	}
+	if _, err := dir.Stat(name); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("stat missing lock = %v, want ErrNotExist", err)
+	}
+}
+
+func TestTryRemoveLockKeepsFreshLockFile(t *testing.T) {
+	t.Setenv("RECALL_CACHE_DIR", t.TempDir())
+
+	dir, err := cacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	const name = "fresh" + cacheExt + ".lock"
+	f, err := dir.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if tryRemoveLock(dir, name, time.Now().Add(-time.Hour)) {
+		t.Error("tryRemoveLock() = true for a fresh lock file, want false")
+	}
+	if _, err := dir.Stat(name); err != nil {
+		t.Errorf("fresh lock file was removed: %v", err)
+	}
+}
+
+func TestStaleLockRejectsReplacedInode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses to remove a file while a handle is open")
+	}
+	t.Setenv("RECALL_CACHE_DIR", t.TempDir())
+	a := &app{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+
+	dir, err := cacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	const name = "replaced" + cacheExt + ".lock"
+	oldFile, err := dir.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldFile.Close()
+	backdate(t, dir, name)
+
+	if err := dir.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+
+	release, ok := a.lock(t.Context(), dir, name)
+	if !ok {
+		t.Fatal("could not take the lock on replacement file")
+	}
+	defer release()
+	backdate(t, dir, name)
+
+	if staleLock(oldFile, dir, name, time.Now()) {
+		t.Error("staleLock() = true for an unlinked inode after replacement, want false")
+	}
+}
+
+func TestConcurrentPrunersDoNotBreakMutualExclusion(t *testing.T) {
+	t.Setenv("RECALL_CACHE_DIR", t.TempDir())
+
+	dir, err := cacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+
+	const name = "contend" + cacheExt + ".lock"
+	done := make(chan struct{})
+	var pruners sync.WaitGroup
+	for range 4 {
+		pruners.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					tryRemoveLock(dir, name, time.Now().Add(time.Hour))
+				}
+			}
+		})
+	}
+
+	var active, overlaps, acquired atomic.Int32
+	var runners sync.WaitGroup
+	for range 4 {
+		a := &app{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+		runners.Go(func() {
+			for range 15 {
+				release, ok := a.lock(t.Context(), dir, name)
+				if !ok {
+					continue
+				}
+				acquired.Add(1)
+				if active.Add(1) > 1 {
+					overlaps.Add(1)
+				}
+				time.Sleep(40 * time.Millisecond)
+				active.Add(-1)
+				release()
+			}
+		})
+	}
+	runners.Wait()
+	close(done)
+	pruners.Wait()
+
+	if acquired.Load() == 0 {
+		t.Fatal("no runner acquired the lock")
+	}
+	if n := overlaps.Load(); n != 0 {
+		t.Errorf("%d overlapping critical sections across %d lock acquisitions", n, acquired.Load())
 	}
 }

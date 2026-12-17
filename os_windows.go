@@ -98,8 +98,8 @@ func (a *app) waitForLock(ctx context.Context, f *os.File, name string, deadline
 	}
 }
 
-func tryRemoveLock(dir *os.Root, name string) bool {
-	f, err := openLockFile(dir, name)
+func tryRemoveLock(dir *os.Root, name string, cutoff time.Time) bool {
+	f, err := dir.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
@@ -107,8 +107,12 @@ func tryRemoveLock(dir *os.Root, name string) bool {
 		f.Close()
 		return false
 	}
+	stale := staleLock(f, dir, name, cutoff)
 	unlockRegion(f)
 	f.Close()
+	if !stale {
+		return false
+	}
 
 	return dir.Remove(name) == nil
 }

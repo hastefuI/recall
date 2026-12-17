@@ -288,7 +288,7 @@ func (a *app) prune(dir *os.Root, maxAge time.Duration) int {
 
 		switch {
 		case strings.HasSuffix(name, ".lock"):
-			if tryRemoveLock(dir, name) {
+			if tryRemoveLock(dir, name, cutoff) {
 				locks++
 			}
 		case prunable(name):
@@ -418,6 +418,18 @@ func confirmLock(f *os.File, dir *os.Root, name string) bool {
 func sameFile(f *os.File, dir *os.Root, name string) bool {
 	held, err := f.Stat()
 	if err != nil {
+		return false
+	}
+	current, err := dir.Stat(name)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(held, current)
+}
+
+func staleLock(f *os.File, dir *os.Root, name string, cutoff time.Time) bool {
+	held, err := f.Stat()
+	if err != nil || held.ModTime().After(cutoff) {
 		return false
 	}
 	current, err := dir.Stat(name)

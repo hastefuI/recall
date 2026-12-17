@@ -82,18 +82,21 @@ func (a *app) waitForLock(ctx context.Context, f *os.File, name string, deadline
 	}
 }
 
-func tryRemoveLock(dir *os.Root, name string) bool {
-	f, err := openLockFile(dir, name)
+func tryRemoveLock(dir *os.Root, name string, cutoff time.Time) bool {
+	f, err := dir.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
 
 	if err := flock(f, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return false // Another process runs this command now.
+		return false
 	}
 	defer flock(f, syscall.LOCK_UN)
 
+	if !staleLock(f, dir, name, cutoff) {
+		return false
+	}
 	return dir.Remove(name) == nil
 }
 
