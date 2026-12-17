@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.27.3-alpine3.24 AS build
+FROM golang:1.27.5-alpine3.25 AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -13,7 +13,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/recall .
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 # A named volume mounted at /tmp/recall inherits this owner and mode.
 RUN adduser -D -H -u 10001 recall \
